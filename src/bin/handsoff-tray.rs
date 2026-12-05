@@ -335,6 +335,8 @@ fn main() -> Result<()> {
         last_tooltip,
         last_tooltip_update,
         has_permissions,
+        false,
+        false,
     );
     loop {
         let action = run_session(
@@ -418,9 +420,10 @@ fn main() -> Result<()> {
 }
 
 /// Tracker state that must survive across tray sessions (icon/tooltip caches,
-/// tooltip rebuild cadence timestamp, and permission logging dedup).
+/// tooltip rebuild cadence timestamp, permission logging dedup, and the last
+/// sampled screen-lock/secure-input states used for transition detection).
 #[allow(clippy::type_complexity)]
-type TrackedState = (bool, String, std::time::Instant, bool);
+type TrackedState = (bool, String, std::time::Instant, bool, bool, bool);
 
 /// Which menu item requested the session end, if any.
 #[allow(clippy::enum_variant_names)]
@@ -527,7 +530,14 @@ fn run_session(
         _help_item,
         _quit_item,
     ) = items;
-    let (was_locked, last_tooltip, last_tooltip_update, has_permissions) = tracked;
+    let (
+        was_locked,
+        last_tooltip,
+        last_tooltip_update,
+        has_permissions,
+        prev_screen_locked,
+        prev_secure_input,
+    ) = tracked;
 
     // Dispatch menu clicks deferred while a dialog owned the loop (issue
     // #36): dialogs consume window-flow clicks themselves (re-fronting the
@@ -582,6 +592,29 @@ fn run_session(
         objc2_foundation::MainThreadMarker::new().expect("tray session must run on main thread");
 
     use tao::platform::run_return::EventLoopExtRunReturn;
+
+    // Window-flow dialogs own the loop via their own `run_return`, so no
+    // session sampling happens while one is open (codex review, PR #48).
+    // A screen-lock or secure-input episode can both start and end inside
+    // that gap; on return the transition edge is gone, and the tap may be
+    // silently delivering nothing while still reporting enabled. Resync the
+    // baselines and, if locked, conservatively force one restart.
+    {
+        let screen_locked_now = handsoff::input_blocking::session::screen_is_locked();
+        let secure_input_now = handsoff::input_blocking::session::secure_input_enabled();
+        *prev_screen_locked = screen_locked_now;
+        *prev_secure_input = secure_input_now;
+
+        let mut core_borrow = core.borrow_mut();
+        if core_borrow.is_locked() {
+            warn!("Tray: returning to the tray loop while locked — forcing tap restart");
+            if let handsoff::TapLifecycleEvent::RestartFailed(e) =
+                core_borrow.force_tap_restart()
+            {
+                handle_tap_lifecycle_event(handsoff::TapLifecycleEvent::RestartFailed(e));
+            }
+        }
+    }
 
     let pending_in_callback = pending_action.clone();
     event_loop.run_return(move |_event, _, control_flow| {
@@ -695,79 +728,62 @@ fn run_session(
             }
         }
 
+        // Session signals: a screen unlock or the end of a secure-input
+        // episode can silence the tap without any disable callback. Sample
+        // them every poll and force a full restart on the transitions while
+        // HandsOff is locked (the locked-but-not-enforcing lockout fault).
+        let screen_locked = handsoff::input_blocking::session::screen_is_locked();
+        let secure_input = handsoff::input_blocking::session::secure_input_enabled();
+
         // Service the shared tap-lifecycle flags (issue #37 N3) — recovers
         // from a macOS tap timeout identically to the old CLI main loop.
         // Tray-specific UX (notifications) layers on the returned event.
         {
             let mut core_borrow = core.borrow_mut();
-            match core_borrow.service_tap_lifecycle() {
-            handsoff::TapLifecycleEvent::TapStopped { tap_was_running: false } => {
-                // Startup-missing / re-grant-degraded: no tap was ever
-                // started. The tray keeps running tapless for the
-                // wizard/re-grant flow; NO PERMISSIONS tooltip covers UX.
-                // NEVER quit here — the app must stay alive to receive the
-                // grant and auto-restart the tap.
-                info!("Tray: Input blocking stopped - no tap was running (permissions missing)");
-            }
-            handsoff::TapLifecycleEvent::TapStopped { tap_was_running: true } => {
-                // Runtime revocation of a live tap: notify, then quit
-                // immediately (user decision 2026-10-05 — no grace period).
-                // The notification is the user's answer to "why did it
-                // quit"; the fixed delivery gap below exists because
-                // notify-rust posts to usernoted asynchronously and an
-                // instant exit can drop it.
-                error!("Tray: Accessibility permissions revoked while tap was running - quitting");
-                #[cfg(target_os = "macos")]
+
+            let repair = handsoff::should_repair_tap(
+                *prev_screen_locked,
+                screen_locked,
+                *prev_secure_input,
+                secure_input,
+                core_borrow.is_locked(),
+            );
+            *prev_screen_locked = screen_locked;
+            *prev_secure_input = secure_input;
+
+            let mut transition_failure = None;
+            if repair {
+                warn!(
+                    "Tray: session transition while locked (screen_locked={}, secure_input={}) — forcing full tap restart",
+                    screen_locked, secure_input
+                );
+                if let handsoff::TapLifecycleEvent::RestartFailed(e) =
+                    core_borrow.force_tap_restart()
                 {
-                    let _ = notify_rust::Notification::new()
-                        .summary("HandsOff - Permissions Revoked")
-                        .body("Accessibility permissions were revoked.\nInput blocking was stopped - your keyboard and mouse work normally now.\n\nHandsOff is quitting. To restore input blocking: re-grant Accessibility permission (System Settings > Privacy & Security > Accessibility) and relaunch HandsOff.")
-                        .timeout(notify_rust::Timeout::Milliseconds(NOTIFICATION_ERROR_TIMEOUT_MS))
-                        .show();
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        NOTIFICATION_EXIT_DELAY_MS,
-                    ));
-                    // Same mechanism as the Quit menu item: deliberately
-                    // skips destructors (dropping the tao event loop's
-                    // CFRunLoop observers panics).
-                    std::process::exit(0);
+                    transition_failure = Some(e);
                 }
             }
-            handsoff::TapLifecycleEvent::Restarted => {
-                #[cfg(target_os = "macos")]
+
+            let mut lifecycle_event = core_borrow.service_tap_lifecycle();
+
+            // Periodic tap-health check while the screen is unlocked (Q2):
+            // catches a tap macOS disabled without delivering the disable
+            // callback. Only a failed repair overrides the lifecycle event.
+            if matches!(&lifecycle_event, handsoff::TapLifecycleEvent::Idle) && !screen_locked {
+                if let handsoff::TapLifecycleEvent::RestartFailed(e) =
+                    core_borrow.reconcile_tap_health()
                 {
-                    let _ = notify_rust::Notification::new()
-                        .summary("HandsOff - Input Blocking Restarted")
-                        .body("Input blocking restarted successfully.\nHandsOff is now active.")
-                        .timeout(notify_rust::Timeout::Milliseconds(NOTIFICATION_TIMEOUT_MS))
-                        .show();
+                    lifecycle_event = handsoff::TapLifecycleEvent::RestartFailed(e);
                 }
             }
-            handsoff::TapLifecycleEvent::RestartFailed(e) => {
-                // Permissions ARE present here (the failure is tap
-                // creation); the app would otherwise sit tapless forever
-                // with no user-visible path forward. Quit unconditionally —
-                // do NOT add a permission re-check gate (that would cancel
-                // the quit on the only case this arm exists for).
-                error!("Tray: Failed to restart input blocking - quitting: {}", e);
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = notify_rust::Notification::new()
-                        .summary("HandsOff - Restart Failed")
-                        .body(&format!(
-                            "Failed to restart input blocking: {}\n\nHandsOff is quitting. Please relaunch to restore input blocking.",
-                            e
-                        ))
-                        .timeout(notify_rust::Timeout::Milliseconds(NOTIFICATION_ERROR_TIMEOUT_MS))
-                        .show();
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        NOTIFICATION_EXIT_DELAY_MS,
-                    ));
-                    std::process::exit(0);
-                }
+
+            // A transition repair failure is fatal too: notify and quit
+            // (user decision Q1 — no deferral behind screen lock).
+            if let Some(e) = transition_failure {
+                lifecycle_event = handsoff::TapLifecycleEvent::RestartFailed(e);
             }
-            handsoff::TapLifecycleEvent::Idle => {}
-            }
+
+            handle_tap_lifecycle_event(lifecycle_event);
         }
 
         // Periodically check permissions and update menu state
@@ -847,6 +863,81 @@ fn run_session(
         std::process::exit(0);
     });
     result
+}
+
+/// Map a [`handsoff::TapLifecycleEvent`] to tray UX: notifications, and the
+/// unconditional quit arms from ADR 0005 (permission revocation, restart
+/// failure). Shared by the poll loop, the session-transition repair, and the
+/// dialog-gap repair on session entry.
+fn handle_tap_lifecycle_event(event: handsoff::TapLifecycleEvent) {
+    match event {
+        handsoff::TapLifecycleEvent::TapStopped { tap_was_running: false } => {
+            // Startup-missing / re-grant-degraded: no tap was ever
+            // started. The tray keeps running tapless for the
+            // wizard/re-grant flow; NO PERMISSIONS tooltip covers UX.
+            // NEVER quit here — the app must stay alive to receive the
+            // grant and auto-restart the tap.
+            info!("Tray: Input blocking stopped - no tap was running (permissions missing)");
+        }
+        handsoff::TapLifecycleEvent::TapStopped { tap_was_running: true } => {
+            // Runtime revocation of a live tap: notify, then quit
+            // immediately (user decision 2026-10-05 — no grace period).
+            // The notification is the user's answer to "why did it
+            // quit"; the fixed delivery gap below exists because
+            // notify-rust posts to usernoted asynchronously and an
+            // instant exit can drop it.
+            error!("Tray: Accessibility permissions revoked while tap was running - quitting");
+            #[cfg(target_os = "macos")]
+            {
+                let _ = notify_rust::Notification::new()
+                    .summary("HandsOff - Permissions Revoked")
+                    .body("Accessibility permissions were revoked.\nInput blocking was stopped - your keyboard and mouse work normally now.\n\nHandsOff is quitting. To restore input blocking: re-grant Accessibility permission (System Settings > Privacy & Security > Accessibility) and relaunch HandsOff.")
+                    .timeout(notify_rust::Timeout::Milliseconds(NOTIFICATION_ERROR_TIMEOUT_MS))
+                    .show();
+                std::thread::sleep(std::time::Duration::from_millis(
+                    NOTIFICATION_EXIT_DELAY_MS,
+                ));
+                // Same mechanism as the Quit menu item: deliberately
+                // skips destructors (dropping the tao event loop's
+                // CFRunLoop observers panics).
+                std::process::exit(0);
+            }
+        }
+        handsoff::TapLifecycleEvent::Restarted => {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = notify_rust::Notification::new()
+                    .summary("HandsOff - Input Blocking Restarted")
+                    .body("Input blocking restarted successfully.\nHandsOff is now active.")
+                    .timeout(notify_rust::Timeout::Milliseconds(NOTIFICATION_TIMEOUT_MS))
+                    .show();
+            }
+        }
+        handsoff::TapLifecycleEvent::RestartFailed(e) => {
+            // Permissions ARE present here (the failure is tap
+            // creation); the app would otherwise sit tapless forever
+            // with no user-visible path forward. Quit unconditionally —
+            // do NOT add a permission re-check gate (that would cancel
+            // the quit on the only case this arm exists for).
+            error!("Tray: Failed to restart input blocking - quitting: {}", e);
+            #[cfg(target_os = "macos")]
+            {
+                let _ = notify_rust::Notification::new()
+                    .summary("HandsOff - Restart Failed")
+                    .body(&format!(
+                        "Failed to restart input blocking: {}\n\nHandsOff is quitting. Please relaunch to restore input blocking.",
+                        e
+                    ))
+                    .timeout(notify_rust::Timeout::Milliseconds(NOTIFICATION_ERROR_TIMEOUT_MS))
+                    .show();
+                std::thread::sleep(std::time::Duration::from_millis(
+                    NOTIFICATION_EXIT_DELAY_MS,
+                ));
+                std::process::exit(0);
+            }
+        }
+        handsoff::TapLifecycleEvent::Idle => {}
+    }
 }
 
 /// Handle the permission re-grant flow from the tray (issue #29): open the
