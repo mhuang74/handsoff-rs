@@ -8,6 +8,10 @@ A menu-bar app that locks keyboard and mouse input until the user types their pa
 Blocking all keyboard and mouse input until the Passphrase is typed.
 _Avoid_: freeze, block, secure
 
+**Enforcement**:
+The event tap is actually intercepting input. A Lock without Enforcement is a fault, not a safe state: the tray repairs the tap on session transitions (screen unlock, secure input ending) and on a periodic tap-health check, and quits if repair fails.
+_Avoid_: enabled, active, running
+
 **Passphrase**:
 A sequence of at least four physical key presses used to unlock. Layout-independent — what matters is the keys pressed, not the characters they produce.
 _Avoid_: password, PIN, key

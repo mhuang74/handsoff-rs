@@ -335,6 +335,8 @@ fn main() -> Result<()> {
         last_tooltip,
         last_tooltip_update,
         has_permissions,
+        false,
+        false,
     );
     loop {
         let action = run_session(
@@ -418,9 +420,10 @@ fn main() -> Result<()> {
 }
 
 /// Tracker state that must survive across tray sessions (icon/tooltip caches,
-/// tooltip rebuild cadence timestamp, and permission logging dedup).
+/// tooltip rebuild cadence timestamp, permission logging dedup, and the last
+/// sampled screen-lock/secure-input states used for transition detection).
 #[allow(clippy::type_complexity)]
-type TrackedState = (bool, String, std::time::Instant, bool);
+type TrackedState = (bool, String, std::time::Instant, bool, bool, bool);
 
 /// Which menu item requested the session end, if any.
 #[allow(clippy::enum_variant_names)]
@@ -527,7 +530,14 @@ fn run_session(
         _help_item,
         _quit_item,
     ) = items;
-    let (was_locked, last_tooltip, last_tooltip_update, has_permissions) = tracked;
+    let (
+        was_locked,
+        last_tooltip,
+        last_tooltip_update,
+        has_permissions,
+        prev_screen_locked,
+        prev_secure_input,
+    ) = tracked;
 
     // Dispatch menu clicks deferred while a dialog owned the loop (issue
     // #36): dialogs consume window-flow clicks themselves (re-fronting the
@@ -695,12 +705,62 @@ fn run_session(
             }
         }
 
+        // Session signals: a screen unlock or the end of a secure-input
+        // episode can silence the tap without any disable callback. Sample
+        // them every poll and force a full restart on the transitions while
+        // HandsOff is locked (the locked-but-not-enforcing lockout fault).
+        let screen_locked = handsoff::input_blocking::session::screen_is_locked();
+        let secure_input = handsoff::input_blocking::session::secure_input_enabled();
+
         // Service the shared tap-lifecycle flags (issue #37 N3) — recovers
         // from a macOS tap timeout identically to the old CLI main loop.
         // Tray-specific UX (notifications) layers on the returned event.
         {
             let mut core_borrow = core.borrow_mut();
-            match core_borrow.service_tap_lifecycle() {
+
+            let repair = handsoff::should_repair_tap(
+                *prev_screen_locked,
+                screen_locked,
+                *prev_secure_input,
+                secure_input,
+                core_borrow.is_locked(),
+            );
+            *prev_screen_locked = screen_locked;
+            *prev_secure_input = secure_input;
+
+            let mut transition_failure = None;
+            if repair {
+                warn!(
+                    "Tray: session transition while locked (screen_locked={}, secure_input={}) — forcing full tap restart",
+                    screen_locked, secure_input
+                );
+                if let handsoff::TapLifecycleEvent::RestartFailed(e) =
+                    core_borrow.force_tap_restart()
+                {
+                    transition_failure = Some(e);
+                }
+            }
+
+            let mut lifecycle_event = core_borrow.service_tap_lifecycle();
+
+            // Periodic tap-health check while the screen is unlocked (Q2):
+            // catches a tap macOS disabled without delivering the disable
+            // callback. Only a failed repair overrides the lifecycle event.
+            if matches!(&lifecycle_event, handsoff::TapLifecycleEvent::Idle) && !screen_locked {
+                if let handsoff::TapLifecycleEvent::RestartFailed(e) =
+                    core_borrow.reconcile_tap_health()
+                {
+                    lifecycle_event = handsoff::TapLifecycleEvent::RestartFailed(e);
+                }
+            }
+
+            // A transition repair failure is fatal too: notify and quit
+            // (user decision Q1 — no deferral behind screen lock).
+            if let Some(e) = transition_failure {
+                lifecycle_event = handsoff::TapLifecycleEvent::RestartFailed(e);
+            }
+
+            match lifecycle_event {
             handsoff::TapLifecycleEvent::TapStopped { tap_was_running: false } => {
                 // Startup-missing / re-grant-degraded: no tap was ever
                 // started. The tray keeps running tapless for the

@@ -73,6 +73,28 @@ fn stopped_event(tap_was_running: bool) -> TapLifecycleEvent {
     TapLifecycleEvent::TapStopped { tap_was_running }
 }
 
+/// Pure repair decision for the locked-but-not-enforcing fault: should a
+/// full tap restart be forced on this poll?
+///
+/// Triggers only while HandsOff is locked, and only on the two transitions
+/// that can silence a session tap without reporting it disabled:
+/// screen lock → unlock, and secure input → off while the screen is
+/// unlocked. No transition (or an unlocked app) never repairs.
+pub fn should_repair_tap(
+    prev_screen_locked: bool,
+    screen_locked: bool,
+    prev_secure: bool,
+    secure: bool,
+    is_locked: bool,
+) -> bool {
+    if !is_locked {
+        return false;
+    }
+    let screen_unlocked = prev_screen_locked && !screen_locked;
+    let secure_ended_unlocked = prev_secure && !secure && !screen_locked;
+    screen_unlocked || secure_ended_unlocked
+}
+
 /// Core HandsOff functionality shared by the Tray App binary
 pub struct HandsOffCore {
     pub state: Arc<AppState>,
@@ -393,6 +415,91 @@ impl HandsOffCore {
         }
     }
 
+    /// Force a full stop+restart of the event tap. Used when a session
+    /// transition (screen unlock / secure-input end) may have silently
+    /// silenced the tap: re-enabling the existing handle is not enough,
+    /// because the tap may still report enabled while delivering nothing.
+    pub fn force_tap_restart(&mut self) -> TapLifecycleEvent {
+        warn!(
+            "[tap-health] Forcing full event tap restart after session transition at {}",
+            wall_clock_now()
+        );
+        match self.restart_event_tap() {
+            Ok(()) => self.verify_repair(),
+            Err(e) => {
+                warn!("[tap-health] Forced event tap restart failed: {}", e);
+                TapLifecycleEvent::RestartFailed(e)
+            }
+        }
+    }
+
+    /// Periodic health check reconciling the held tap with the system's
+    /// `CGEventTapIsEnabled` flag.
+    ///
+    /// A lock is only safe while the tap actually enforces input. The tap
+    /// can be silently disabled (sleep/wake timeout) without the disable
+    /// callback being delivered, so the tray polls this while the screen is
+    /// unlocked. Missing cached permissions are the permission monitor's
+    /// path (never a quit): returns `Idle`.
+    pub fn reconcile_tap_health(&mut self) -> TapLifecycleEvent {
+        if !self.has_accessibility_permissions() {
+            return TapLifecycleEvent::Idle;
+        }
+
+        match self.event_tap {
+            Some(tap) => {
+                let enabled = unsafe { event_tap::CGEventTapIsEnabled(tap) };
+                if enabled {
+                    return TapLifecycleEvent::Idle;
+                }
+                warn!(
+                    "[tap-health] Event tap present but disabled at {} — re-enabling",
+                    wall_clock_now()
+                );
+                // `reenable_event_tap` falls back to a full restart when the
+                // existing handle cannot be re-enabled.
+                match self.reenable_event_tap() {
+                    Ok(()) => self.verify_repair(),
+                    Err(e) => {
+                        warn!("[tap-health] Re-enable failed: {}", e);
+                        TapLifecycleEvent::RestartFailed(e)
+                    }
+                }
+            }
+            None => {
+                warn!(
+                    "[tap-health] No event tap while permissions are cached present at {} — restarting",
+                    wall_clock_now()
+                );
+                match self.restart_event_tap() {
+                    Ok(()) => self.verify_repair(),
+                    Err(e) => {
+                        warn!("[tap-health] Tap restart failed: {}", e);
+                        TapLifecycleEvent::RestartFailed(e)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Confirm a repair left a tap that reports enabled.
+    ///
+    /// `restart_event_tap` can return `Ok` while the freshly created tap is
+    /// still disabled (the exact locked-but-not-enforcing failure); without
+    /// this check the next poll would destroy and recreate the tap forever.
+    fn verify_repair(&self) -> TapLifecycleEvent {
+        let enabled = self
+            .event_tap
+            .is_some_and(|tap| unsafe { event_tap::CGEventTapIsEnabled(tap) });
+        if enabled {
+            TapLifecycleEvent::Restarted
+        } else {
+            let e = anyhow::anyhow!("event tap is still disabled after a full restart");
+            warn!("[tap-health] {}", e);
+            TapLifecycleEvent::RestartFailed(e)
+        }
+    }
+
     /// Service the tap-lifecycle flags — the ONE block both binary main
     /// loops must run each poll (issue #37 N3).
     ///
@@ -427,12 +534,15 @@ impl HandsOffCore {
         if self.state.should_reenable_event_tap_and_clear() {
             info!("Re-enabling existing event tap after sleep/wake timeout");
             if let Err(e) = self.reenable_event_tap() {
+                // `reenable_event_tap` already fell back to a full restart
+                // internally; reaching here means both failed. Report it so
+                // the tray can notify and quit instead of leaving a lock
+                // that enforces nothing (ADR 0005 §4).
                 warn!(
-                    "Failed to re-enable event tap: {} — will attempt full restart",
+                    "Failed to re-enable event tap: {} — full restart also failed",
                     e
                 );
-                // reenable_event_tap already falls back to restart internally,
-                // but log the failure so it's visible in telemetry
+                return TapLifecycleEvent::RestartFailed(e);
             }
         }
 
@@ -759,21 +869,54 @@ mod tests {
 
     #[test]
     fn test_service_tap_lifecycle_consumes_reenable_flag() {
-        // Issue #37 N3: the re-enable flag (set on macOS tap timeout) must
-        // be consumed by the shared servicing block. reenable_event_tap
-        // falls back to a full restart when no tap is held, so this
-        // exercises the full fallback path and must NOT return TapStopped.
+        // Issue #37 N3 / locked-but-not-enforcing fix: the re-enable flag
+        // (set on macOS tap timeout) must be consumed. With no tap held,
+        // `reenable_event_tap` falls back to a full restart; without the
+        // Accessibility grant that fails, and the failure MUST surface as
+        // `RestartFailed` (the tray notifies and quits) — never a swallowed
+        // `Idle` while the lock state stays true.
         let mut core = HandsOffCore::new(crate::utils::hash_keycodes(&[0, 12, 15, 37]));
         core.state.request_reenable_event_tap();
 
-        let event = core.service_tap_lifecycle();
-        assert!(
-            !matches!(event, TapLifecycleEvent::TapStopped { .. }),
-            "re-enable must never report TapStopped"
-        );
+        match core.service_tap_lifecycle() {
+            TapLifecycleEvent::RestartFailed(_) => {}
+            other => panic!(
+                "a re-enable whose full-restart fallback fails must report RestartFailed, got {other:?}"
+            ),
+        }
         // Flag consumed: second pass must be idle.
         assert!(matches!(
             core.service_tap_lifecycle(),
+            TapLifecycleEvent::Idle
+        ));
+    }
+
+    #[test]
+    fn test_should_repair_tap_transitions() {
+        // The two transitions that can silence a live tap.
+        assert!(should_repair_tap(true, false, false, false, true));
+        assert!(should_repair_tap(false, false, true, false, true));
+
+        // While the screen is still locked, secure-input ending is deferred
+        // to the unlock transition.
+        assert!(!should_repair_tap(false, true, true, false, true));
+
+        // No transition, or an unlocked app: never repair.
+        assert!(!should_repair_tap(false, false, false, false, true));
+        assert!(!should_repair_tap(true, true, true, true, true));
+        assert!(!should_repair_tap(true, false, false, false, false));
+        assert!(!should_repair_tap(false, false, true, false, false));
+    }
+
+    #[test]
+    fn test_reconcile_tap_health_missing_permissions_is_idle() {
+        // Permission loss is the permission monitor's path (startup-missing
+        // / re-grant): the health check must NEVER report a failure or quit
+        // for it.
+        let mut core = HandsOffCore::new(crate::utils::hash_keycodes(&[0, 12, 15, 37]));
+        assert!(!core.has_accessibility_permissions());
+        assert!(matches!(
+            core.reconcile_tap_health(),
             TapLifecycleEvent::Idle
         ));
     }

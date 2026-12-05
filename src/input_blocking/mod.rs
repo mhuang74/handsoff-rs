@@ -1,5 +1,6 @@
 pub mod event_tap;
 pub mod hotkeys;
+pub mod session;
 
 use crate::app_state::AppState;
 use crate::auth;
