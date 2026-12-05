@@ -1,7 +1,7 @@
 # ADR 0006: A Lock must be enforced; an unenforceable lock quits
 
 Date: 2026-12-05
-Status: Proposed
+Status: Accepted
 Related: ADR 0005, CONTEXT.md ("Enforcement"), incident 2026-12-05
 
 ## Context
@@ -45,6 +45,10 @@ unreachable for that path.
 - The tap restarts on every unlock/secure-input transition while locked;
   each restart creates a new WindowServer connection, but these transitions
   are rare (contrast the per-callback path the tap itself avoids).
+- Window-flow dialogs run their own event loop, so sampling pauses while
+  one is open. On return the tray resyncs the transition baselines and, if
+  still locked, forces one conservative restart — a screen or secure-input
+  episode may have both started and ended inside the gap.
 - While the macOS screen is locked, the periodic health repair does not run
   (input cannot reach applications there); the unlock transition covers the
   span.

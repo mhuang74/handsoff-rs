@@ -95,6 +95,16 @@ pub fn should_repair_tap(
     screen_unlocked || secure_ended_unlocked
 }
 
+/// Map an unrecoverable re-enable failure to the tray's notify+quit event.
+///
+/// `reenable_event_tap` already fell back to a full restart internally;
+/// reaching the error means both failed and the held lock enforces nothing
+/// (ADR 0005 §4). Split out so a failure is provably never mapped to `Idle`.
+fn reenable_failure_event(e: anyhow::Error) -> TapLifecycleEvent {
+    warn!("Failed to re-enable event tap: {} — full restart also failed", e);
+    TapLifecycleEvent::RestartFailed(e)
+}
+
 /// Core HandsOff functionality shared by the Tray App binary
 pub struct HandsOffCore {
     pub state: Arc<AppState>,
@@ -534,15 +544,7 @@ impl HandsOffCore {
         if self.state.should_reenable_event_tap_and_clear() {
             info!("Re-enabling existing event tap after sleep/wake timeout");
             if let Err(e) = self.reenable_event_tap() {
-                // `reenable_event_tap` already fell back to a full restart
-                // internally; reaching here means both failed. Report it so
-                // the tray can notify and quit instead of leaving a lock
-                // that enforces nothing (ADR 0005 §4).
-                warn!(
-                    "Failed to re-enable event tap: {} — full restart also failed",
-                    e
-                );
-                return TapLifecycleEvent::RestartFailed(e);
+                return reenable_failure_event(e);
             }
         }
 
@@ -871,24 +873,38 @@ mod tests {
     fn test_service_tap_lifecycle_consumes_reenable_flag() {
         // Issue #37 N3 / locked-but-not-enforcing fix: the re-enable flag
         // (set on macOS tap timeout) must be consumed. With no tap held,
-        // `reenable_event_tap` falls back to a full restart; without the
-        // Accessibility grant that fails, and the failure MUST surface as
-        // `RestartFailed` (the tray notifies and quits) — never a swallowed
-        // `Idle` while the lock state stays true.
+        // `reenable_event_tap` falls back to a full restart. Whether that
+        // succeeds depends on the host's Accessibility grant (CI runners
+        // can create taps), so either `Idle` (recovered) or `RestartFailed`
+        // (the tray notifies and quits) is valid — `TapStopped` is not.
         let mut core = HandsOffCore::new(crate::utils::hash_keycodes(&[0, 12, 15, 37]));
         core.state.request_reenable_event_tap();
 
-        match core.service_tap_lifecycle() {
-            TapLifecycleEvent::RestartFailed(_) => {}
-            other => panic!(
-                "a re-enable whose full-restart fallback fails must report RestartFailed, got {other:?}"
+        let event = core.service_tap_lifecycle();
+        assert!(
+            matches!(
+                event,
+                TapLifecycleEvent::Idle | TapLifecycleEvent::RestartFailed(_)
             ),
-        }
+            "re-enable must never report TapStopped, got {event:?}"
+        );
         // Flag consumed: second pass must be idle.
         assert!(matches!(
             core.service_tap_lifecycle(),
             TapLifecycleEvent::Idle
         ));
+    }
+
+    #[test]
+    fn test_unrecoverable_reenable_is_reported_not_swallowed() {
+        // The failure mapping itself is host-independent: a re-enable whose
+        // restart fallback failed must surface as RestartFailed (the tray's
+        // notify+quit arm), never as Idle.
+        let event = reenable_failure_event(anyhow::anyhow!("tap creation failed"));
+        assert!(
+            matches!(event, TapLifecycleEvent::RestartFailed(_)),
+            "an unrecoverable re-enable must report RestartFailed, got {event:?}"
+        );
     }
 
     #[test]
