@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.11.0] - 2026-12-05
+
+## 📦 Uncategorized
+
+- fix: enforce tap health on session transitions (locked-but-not-enforcing lockout)
+   - PR: #48
+
+
+
 ## [0.10.0] - 2026-10-05
 
 ## 📦 Uncategorized
